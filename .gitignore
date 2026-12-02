@@ -1,11 +1,11 @@
 /var
 /publish
 .idea
+/.vpot
 /supervisord
 /test.log*
 .tags*
 /debug
 /go-debug.json
-/vendor
 /supd*
 *.exe

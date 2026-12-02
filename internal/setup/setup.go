@@ -10,6 +10,7 @@ package setup
 
 import (
 	"fmt"
+	"io/ioutil"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -242,7 +243,8 @@ func writeAsRoot(dst string, data []byte, mode os.FileMode) error {
 		log.Printf("[dry-run] would sudo tee %s (%d bytes, mode=%v)", dst, len(data), mode)
 		return nil
 	}
-	tmp, err := os.CreateTemp("", "supd-setup-*")
+	// 使用 ioutil.TempFile 而非 os.CreateTemp，保持与 go1.10 工具链兼容。
+	tmp, err := ioutil.TempFile("", "supd-setup-*")
 	if err != nil {
 		return err
 	}

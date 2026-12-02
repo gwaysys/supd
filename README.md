@@ -5,16 +5,30 @@ obtain it:
 
 ## Build from source
 
-Clone the repository and build the binary in place. Requires a Go
-toolchain (1.13 or newer).
+Clone the repository and build the binary in place. This release line is built
+with **Go 1.10.8** in GOPATH mode; all third-party code is frozen in `vendor/`,
+so the build itself needs no network access:
 
 ```text
 git clone https://github.com/gwaysys/supd.git
 cd supd
-go build
-sudo ./supd setup install   # install into /usr/local/bin + /etc/supd
-sudo ./supd setup clean     # uninstall (leaves /etc/supd for manual removal)
+script/build-go110.sh            # build -> bin/supd (dynamic)
+script/build-go110.sh --static   # build -> bin/supd (static)
+sudo ./bin/supd setup install    # install into /usr/local/bin + /etc/supd
+sudo ./bin/supd setup clean      # uninstall (leaves /etc/supd for manual removal)
 ```
+
+`script/build-go110.sh` uses `/usr/local/go1.10.8` by default (override with
+`GO110`), and satisfies go1.10's GOPATH requirement through a symlink under
+`var/gopath` (git-ignored).
+
+> Newer toolchains (Go 1.13+) can still build in module mode with plain
+> `go build`: `go.mod` keeps the full dependency graph and `vendor/` is not
+> auto-enabled for a `go 1.10` module. The module-mode baseline is frozen at
+> tag `v1.2.1`.
+>
+> When upgrading any dependency, run `script/sync-vendor.sh` afterwards and make
+> sure the new version does not use language/stdlib features newer than Go 1.10.
 
 ## Install via `go install`
 
@@ -25,7 +39,7 @@ toolchain to download a pre-built module from GitHub and place it in
 ```text
 go install github.com/gwaysys/supd@latest    # latest tagged release
 # or pin a specific version:
-go install github.com/gwaysys/supd@v1.2.0
+go install github.com/gwaysys/supd@v1.2.1
 
 sudo supd setup install   # registers supd with systemd / launchd,
                           # drops /usr/local/bin/{supd,supc} and
@@ -66,9 +80,9 @@ In this project, the supervisord is re-implemented in go-lang. The compiled supe
 
 Before compiling the supervisord, make sure the go-lang is installed in your environement.
 
-To compile the go-lang version supervisord, run following commands (required go 1.11+):
+To compile the go-lang version supervisord, run following commands (this branch is built with go 1.10.8, see `script/build-go110.sh`):
 
-1. local: `go build`
+1. local: `script/build-go110.sh` (or plain `go build` with a newer toolchain)
 1. linux: `env GOOS=linux GOARCH=amd64 go build -o supervisord_linux_amd64`
 
 # Run the supervisord

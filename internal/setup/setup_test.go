@@ -1,10 +1,40 @@
 package setup
 
 import (
+	"io/ioutil"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+// --- go1.10 兼容测试助手 ---
+// t.TempDir/t.Setenv/os.WriteFile 分别需要 go1.15/1.17/1.16，这里用 ioutil 等价实现。
+
+func tempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := ioutil.TempDir("", "supd-test-")
+	if err != nil {
+		t.Fatalf("TempDir: %v", err)
+	}
+	return dir
+}
+
+func writeFile(name string, data []byte, perm os.FileMode) error {
+	return ioutil.WriteFile(name, data, perm)
+}
+
+// setenv 设置环境变量，返回的函数用于恢复原值（替代 t.Setenv）。
+func setenv(k, v string) func() {
+	old, ok := os.LookupEnv(k)
+	os.Setenv(k, v)
+	return func() {
+		if ok {
+			os.Setenv(k, old)
+		} else {
+			os.Unsetenv(k)
+		}
+	}
+}
 
 func TestSupcScriptLiteral(t *testing.T) {
 	want := "#/bin/sh\n\nsudo supd ctl \"$@\"\n"
@@ -59,12 +89,13 @@ func TestSetupHandlersRegistration(t *testing.T) {
 }
 
 func TestLocateSourceBinaryOverride(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDir(t)
+	defer os.RemoveAll(dir)
 	bin := filepath.Join(dir, "fake-supd")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0755); err != nil {
+	if err := writeFile(bin, []byte("#!/bin/sh\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(sourceEnvName, bin)
+	defer setenv(sourceEnvName, bin)()
 
 	got, err := locateSourceBinary()
 	if err != nil {
@@ -76,7 +107,7 @@ func TestLocateSourceBinaryOverride(t *testing.T) {
 }
 
 func TestLocateSourceBinaryMissingOverride(t *testing.T) {
-	t.Setenv(sourceEnvName, "/nonexistent/supd-path-for-test")
+	defer setenv(sourceEnvName, "/nonexistent/supd-path-for-test")()
 	if _, err := locateSourceBinary(); err == nil {
 		t.Fatal("expected error when SUPD_SETUP_SOURCE points at a missing file")
 	}
@@ -155,7 +186,8 @@ func TestResolveInstallPathsOverrides(t *testing.T) {
 }
 
 func TestNeedsWriteMissing(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDir(t)
+	defer os.RemoveAll(dir)
 	missing := filepath.Join(dir, "nope")
 	if !needsWrite(missing) {
 		t.Fatalf("needsWrite should return true for a missing path")
@@ -163,9 +195,10 @@ func TestNeedsWriteMissing(t *testing.T) {
 }
 
 func TestNeedsWriteNonEmpty(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDir(t)
+	defer os.RemoveAll(dir)
 	p := filepath.Join(dir, "filled")
-	if err := os.WriteFile(p, []byte("hi"), 0644); err != nil {
+	if err := writeFile(p, []byte("hi"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if needsWrite(p) {
@@ -174,9 +207,10 @@ func TestNeedsWriteNonEmpty(t *testing.T) {
 }
 
 func TestNeedsWriteEmpty(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDir(t)
+	defer os.RemoveAll(dir)
 	p := filepath.Join(dir, "empty")
-	if err := os.WriteFile(p, nil, 0644); err != nil {
+	if err := writeFile(p, nil, 0644); err != nil {
 		t.Fatal(err)
 	}
 	if !needsWrite(p) {
@@ -185,11 +219,13 @@ func TestNeedsWriteEmpty(t *testing.T) {
 }
 
 func TestRunExtractDryRun(t *testing.T) {
-	src := filepath.Join(t.TempDir(), "fake-supd")
-	if err := os.WriteFile(src, []byte("#!/bin/sh\n"), 0755); err != nil {
+	dir := tempDir(t)
+	defer os.RemoveAll(dir)
+	src := filepath.Join(dir, "fake-supd")
+	if err := writeFile(src, []byte("#!/bin/sh\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(dryRunEnvName, "1")
+	defer setenv(dryRunEnvName, "1")()
 	binPath := "/opt/supd-test/bin"
 
 	if err := RunExtract(src, binPath); err != nil {
@@ -204,7 +240,7 @@ func TestRunExtractMissingSource(t *testing.T) {
 }
 
 func TestSetupExecuteExtractMissingSource(t *testing.T) {
-	t.Setenv(sourceEnvName, "/no/such/supd-for-extract-test")
+	defer setenv(sourceEnvName, "/no/such/supd-for-extract-test")()
 	c := &Command{Op: "extract"}
 	if err := c.Execute(nil); err != nil {
 		t.Fatalf("Execute(extract) = %v, want nil (missing source must surface as message, not error)", err)

@@ -7,7 +7,7 @@
 export PRJ_ROOT=`pwd`
 export PRJ_NAME="supd"
 export GOBIN=$PRJ_ROOT/bin
-export GO111MODULE=on
+export GO111MODULE=off
 
 export BUILD_VER=""
 # Env of the var path which the version will write to, example: github.com/gwaysys/supd/version.Version
@@ -40,7 +40,12 @@ export PUB_APP_RES=""
 # Setting GOROOT
 # -------------------------------------------------
 if [ -z "$GOROOT" ]; then
-    export GOROOT="/usr/local/go"
+    # 本工程已降级为 go1.10 可编译，优先使用 go1.10.8 工具链。
+    if [ -x "/usr/local/go1.10.8/bin/go" ]; then
+        export GOROOT="/usr/local/go1.10.8"
+    else
+        export GOROOT="/usr/local/go"
+    fi
 fi
 
 # Setting GOBIN to PATH
