@@ -11,6 +11,7 @@ require (
 	github.com/ochinchina/go-reaper v0.0.0-20181016012355-6b11389e79fc
 	github.com/sirupsen/logrus v1.8.3
 	github.com/smartystreets/goconvey v1.8.1 // indirect
+	golang.org/x/sys v0.6.0
 	gopkg.in/fsnotify.v1 v1.4.7 // indirect
 	gopkg.in/go-ini/ini.v1 v1.46.0
 	gopkg.in/ini.v1 v1.62.0

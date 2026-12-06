@@ -1,11 +1,14 @@
 package setup
 
 import (
+	"bytes"
 	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gwaysys/supd/internal/secret"
 )
 
 // --- go1.10 兼容测试助手 ---
@@ -283,5 +286,69 @@ func TestDemoIniTplBytes(t *testing.T) {
 	if want != DemoIniTpl {
 		t.Fatalf("DemoIniTpl mismatch (pinned literal %d bytes vs const %d bytes)",
 			len(want), len(DemoIniTpl))
+	}
+}
+
+func TestParsePurgeConfirmation(t *testing.T) {
+	yes := []string{"yes", "YES", " Yes \n", "yes\r\n"}
+	for _, s := range yes {
+		if !parsePurgeConfirmation(s) {
+			t.Errorf("parsePurgeConfirmation(%q) = false, want true", s)
+		}
+	}
+	no := []string{"", "\n", "y", "no", "yes please", "true"}
+	for _, s := range no {
+		if parsePurgeConfirmation(s) {
+			t.Errorf("parsePurgeConfirmation(%q) = true, want false", s)
+		}
+	}
+}
+
+func TestEnsureSecretDirDryRun(t *testing.T) {
+	base := tempDir(t)
+	defer os.RemoveAll(base)
+	store := filepath.Join(base, "secret")
+	defer setenv(secret.EnvDir, store)()
+	defer setenv(dryRunEnvName, "1")()
+
+	if err := ensureSecretDir(); err != nil {
+		t.Fatalf("ensureSecretDir dry-run: %v", err)
+	}
+	if _, err := os.Stat(store); !os.IsNotExist(err) {
+		t.Fatalf("dry-run must not create %s (stat err=%v)", store, err)
+	}
+}
+
+func TestPurgeSecretCancel(t *testing.T) {
+	base := tempDir(t)
+	defer os.RemoveAll(base)
+	store := filepath.Join(base, "secret")
+	defer setenv(secret.EnvDir, store)()
+
+	var out bytes.Buffer
+	if err := purgeSecret(strings.NewReader("no\n"), &out); err != nil {
+		t.Fatalf("purgeSecret cancel: %v", err)
+	}
+	if !strings.Contains(out.String(), "保留") {
+		t.Fatalf("cancel message = %q", out.String())
+	}
+}
+
+func TestPurgeSecretConfirmedDryRun(t *testing.T) {
+	base := tempDir(t)
+	defer os.RemoveAll(base)
+	store := filepath.Join(base, "secret")
+	if err := os.Mkdir(store, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer setenv(secret.EnvDir, store)()
+	defer setenv(dryRunEnvName, "1")()
+
+	var out bytes.Buffer
+	if err := purgeSecret(strings.NewReader("yes\n"), &out); err != nil {
+		t.Fatalf("purgeSecret dry-run: %v", err)
+	}
+	if _, err := os.Stat(store); err != nil {
+		t.Fatalf("dry-run must keep %s: %v", store, err)
 	}
 }

@@ -9,12 +9,18 @@
 package setup
 
 import (
+	"bufio"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strings"
+
+	"github.com/gwaysys/supd/internal/secret"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -27,6 +33,10 @@ type Command struct {
 	// Flags. Defaults align with the historical install_bin.sh paths.
 	BinPath string `short:"b" long:"bin-path" description:"destination directory for supd + supc binaries (default /usr/local/bin)"`
 	EtcPath string `short:"e" long:"etc-path" description:"destination directory for supd.ini and conf.d (default /etc/supd)"`
+
+	// PurgeSecret applies to `setup clean`: secrets are preserved by
+	// default, and this flag requires an interactive "yes" confirmation.
+	PurgeSecret bool `long:"purge-secret" description:"with clean: also delete the secret store after a 'yes' confirmation"`
 }
 
 // supcScript is the literal content written to <bin-path>/supc by `supd setup install`.
@@ -94,9 +104,9 @@ var handlers = map[string]func(op, src, binPath, etcPath string) error{}
 
 // Default install paths, kept aligned with the original install_bin.sh.
 const (
-	BinPath  = "/usr/local/bin"
-	EtcPath  = "/etc/supd"
-	usrBin   = "/usr/bin"
+	BinPath       = "/usr/local/bin"
+	EtcPath       = "/etc/supd"
+	usrBin        = "/usr/bin"
 	dryRunEnvName = "SUPD_SETUP_DRYRUN"
 	sourceEnvName = "SUPD_SETUP_SOURCE"
 	forceEnvName  = "SUPD_SETUP_FORCE_INSTALL"
@@ -338,6 +348,10 @@ func installBin(src, installBinPath, installEtcPath string) error {
 		log.Printf("demo.ini.tpl already present at %s, skipping write", tplDst)
 	}
 
+	if err := ensureSecretDir(); err != nil {
+		return err
+	}
+
 	if !isDryRun() {
 		fmt.Println("Install supd done.")
 	}
@@ -372,15 +386,117 @@ func upgradeBin(src, installBinPath string) error {
 // cleanBin removes supd + supc from bin-path but leaves etc-path alone,
 // matching the historical "need remove '$install_etc_path' by manully" behavior.
 func cleanBin(installBinPath string) error {
+	secretDir := secret.ResolveDir("")
 	if isDryRun() {
 		log.Printf("[dry-run] would sudo rm -f %s/supd %s/supc", installBinPath, installBinPath)
-		log.Printf("[dry-run] /etc/supd must be removed manually")
+		log.Printf("[dry-run] /etc/supd and the secret store %s must be removed manually", secretDir)
 		return nil
 	}
 	// Best-effort: ignore individual rm failures so partial installs can still be cleaned.
 	_ = sudoExec("rm", "-f", filepath.Join(installBinPath, "supd"))
 	_ = sudoExec("rm", "-f", filepath.Join(installBinPath, "supc"))
 	fmt.Printf("Clean bin done, need remove '%s' by manully.\n", EtcPath)
+	fmt.Printf("Secret store %s was kept; use 'supd setup clean --purge-secret' to delete it.\n", secretDir)
+	return nil
+}
+
+// installUser returns the account that should own the secret store:
+// SUP_USER (env.sh), then SUDO_USER, then the current user.
+func installUser() string {
+	for _, k := range []string{"SUP_USER", "SUDO_USER"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	if u, err := user.Current(); err == nil {
+		return u.Username
+	}
+	return ""
+}
+
+// ensureSecretDir creates /var/supd/secret (or SUPD_SECRET_DIR) with
+// exactly 0700 and hands it to the install user. It runs through sudoExec
+// so a non-root `sudo ./supd setup install` can provision it too.
+func ensureSecretDir() error {
+	dir := secret.ResolveDir("")
+	owner := installUser()
+	if isDryRun() {
+		log.Printf("[dry-run] would create secret store %s (0700, owner %s)", dir, owner)
+		return nil
+	}
+	if err := sudoExec("mkdir", "-p", dir); err != nil {
+		return err
+	}
+	if err := sudoExec("chmod", "0700", dir); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("检查密钥目录 %s 失败: %v", dir, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("密钥目录 %s 不是受信任的普通目录（拒绝符号链接）", dir)
+	}
+	if fi.Mode().Perm() != 0700 {
+		return fmt.Errorf("密钥目录 %s 权限为 %04o，无法设置为 0700", dir, fi.Mode().Perm())
+	}
+	if owner == "" {
+		fmt.Printf("Secret store ready: %s (0700)\n", dir)
+		return nil
+	}
+	u, err := user.Lookup(owner)
+	if err != nil {
+		return fmt.Errorf("解析安装用户 %q 失败: %v", owner, err)
+	}
+	if err := sudoExec("chown", u.Uid+":"+u.Gid, dir); err != nil {
+		return err
+	}
+	warnSecretTraversal(dir)
+	fmt.Printf("Secret store ready: %s (0700, owner %s)\n", dir, owner)
+	return nil
+}
+
+// warnSecretTraversal warns when the store's parent directory has no
+// execute bit at all: then only root can traverse it, so a non-root
+// service account cannot use the default location directly.
+func warnSecretTraversal(dir string) {
+	parent := filepath.Dir(dir)
+	fi, err := os.Lstat(parent)
+	if err != nil {
+		return
+	}
+	if fi.Mode().Perm()&0111 == 0 {
+		fmt.Fprintf(os.Stderr, "warning: %s 没有执行权限位，非 root 用户无法穿越它访问 %s；请用 sudo 运行 supd ctl，或把 %s 指向该用户可访问的目录\n",
+			parent, dir, secret.EnvDir)
+	}
+}
+
+func parsePurgeConfirmation(s string) bool {
+	return strings.EqualFold(strings.TrimSpace(s), "yes")
+}
+
+// purgeSecret is opt-in (`setup clean --purge-secret`) and requires the
+// operator to type "yes"; a blank line, EOF or anything else keeps the
+// store untouched.
+func purgeSecret(stdin io.Reader, stdout io.Writer) error {
+	dir := secret.ResolveDir("")
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+	fmt.Fprintf(os.Stderr, "WARNING: 将永久删除密钥目录 %s 及其全部密钥。\n输入 yes 确认: ", dir)
+	line, _ := bufio.NewReader(stdin).ReadString('\n')
+	if !parsePurgeConfirmation(line) {
+		fmt.Fprintln(stdout, "已取消，密钥目录保留。")
+		return nil
+	}
+	if isDryRun() {
+		log.Printf("[dry-run] would sudo rm -rf %s", dir)
+		return nil
+	}
+	if err := sudoExec("rm", "-rf", dir); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Secret store %s removed.\n", dir)
 	return nil
 }
 
@@ -473,7 +589,13 @@ func (c *Command) Execute(args []string) error {
 		return nil
 	}
 
-	return handler(op, src, c.BinPath, c.EtcPath)
+	if err := handler(op, src, c.BinPath, c.EtcPath); err != nil {
+		return err
+	}
+	if op == "clean" && c.PurgeSecret {
+		return purgeSecret(os.Stdin, os.Stdout)
+	}
+	return nil
 }
 
 // HandlerForTest exposes the handlers map for tests; do not use from production code.

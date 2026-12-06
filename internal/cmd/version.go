@@ -4,7 +4,7 @@ import (
 	"fmt"
 )
 
-const Version = "v1.4.0"
+const Version = "v1.5.0"
 
 type VersionCommand struct {
 }

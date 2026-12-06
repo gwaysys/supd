@@ -625,4 +625,16 @@ func Register(parser *flags.Parser) {
 		"get the log of specified program",
 		"get the log of specified program",
 		&tailCommand)
+	ctlCmd.AddCommand("pass-add",
+		"store a secret from stdin (never from argv)",
+		"read a secret from stdin or --fd, confirm it on a TTY, and store it atomically",
+		&passAddCommand)
+	ctlCmd.AddCommand("pass-get",
+		"print a stored secret to stdout",
+		"print the exact stored bytes (or base64) without adding a newline",
+		&passGetCommand)
+	ctlCmd.AddCommand("pass-del",
+		"delete a stored secret",
+		"delete a stored secret and fsync the store directory",
+		&passDelCommand)
 }
