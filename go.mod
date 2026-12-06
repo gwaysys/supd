@@ -3,7 +3,6 @@ module github.com/gwaysys/supd
 go 1.10
 
 require (
-	github.com/gorilla/mux v1.7.3
 	github.com/gwaylib/errors v0.0.0-20190718041537-e442aeb61900
 	github.com/hpcloud/tail v1.0.0
 	github.com/jessevdk/go-flags v1.4.0

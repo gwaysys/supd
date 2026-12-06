@@ -581,7 +581,7 @@ func (s *Supervisor) reload() (error, []string, []string, []string) {
 
 	s.setSupervisordInfo()
 	s.startEventListeners()
-	if err := s.startHttpServer(); err != nil {
+	if err := s.startRPCServer(); err != nil {
 		return errors.As(err), nil, nil, nil
 	}
 
@@ -685,34 +685,56 @@ func (s *Supervisor) startEventListeners() {
 	}
 }
 
-func (s *Supervisor) startHttpServer() error {
-	s.rpcServer.Stop() // restart listen port
+// startRPCServer (re)starts the control transport. Only a unix domain socket
+// is supported: an [inet_http_server] section is a hard configuration error,
+// so supd can never silently listen on a TCP port.
+func (s *Supervisor) startRPCServer() error {
+	// Validate before Stop(): a bad reload must not take a working control
+	// channel down.
+	if err := ValidateTransportConfig(s.config); err != nil {
+		return err
+	}
 
-	httpServerConfig, ok := s.config.GetInetHttpServer()
-	if ok {
-		addr := httpServerConfig.GetString("port", "")
-		if addr != "" {
-			go s.rpcServer.StartInetHttpServer(httpServerConfig.GetString("username", ""), httpServerConfig.GetString("password", ""), addr)
+	s.rpcServer.Stop() // restart listen socket
+
+	unixConf, ok := s.config.GetUnixHttpServer()
+	if !ok {
+		log.Warn("no [unix_http_server] section configured, control RPC is disabled")
+		return nil
+	}
+
+	// There is no HTTP basic auth anymore; the socket file mode is the access
+	// control. Keep parsing the legacy keys so old configs do not fail, but
+	// make the behavior explicit in the log.
+	username := unixConf.GetString("username", "")
+	password := unixConf.GetString("password", "")
+	if username != "" || password != "" {
+		log.Warn("[unix_http_server] username/password are ignored; access is controlled by the socket file permissions (directory 0700, socket 0600)")
+	}
+
+	env := config.NewStringExpression("here", s.config.GetConfigFileDir())
+	sockFile, err := env.Eval(unixConf.GetString("file", "/var/supd/supd.sock"))
+	if err != nil {
+		return errors.As(err)
+	}
+	// Normalize relative socket paths so both net.Listen and the unix:// URL
+	// used by the liveness probe refer to the same absolute path.
+	sockFile, err = filepath.Abs(sockFile)
+	if err != nil {
+		return errors.As(err)
+	}
+
+	// Check whether another daemon already serves this socket.
+	if c, err := rpcclient.NewRPCClient("unix://"+sockFile, false); err == nil {
+		ver, verr := c.GetVersion()
+		c.Close()
+		if verr == nil {
+			return errors.New("already running").As(ver.Version)
 		}
 	}
 
-	httpServerConfig, ok = s.config.GetUnixHttpServer()
-	if ok {
-		username := httpServerConfig.GetString("username", "")
-		password := httpServerConfig.GetString("password", "")
-		env := config.NewStringExpression("here", s.config.GetConfigFileDir())
-		sockFile, err := env.Eval(httpServerConfig.GetString("file", "/tmp/supervisord.sock"))
-		if err != nil {
-			return errors.As(err)
-		} else {
-			// checking is alive
-			c := rpcclient.NewRPCClient("unix://"+sockFile, username, password, false)
-			ver, err := c.GetVersion()
-			if err == nil {
-				return errors.New("already running").As(ver)
-			}
-			go s.rpcServer.StartUnixHttpServer(username, password, sockFile)
-		}
+	if err := s.rpcServer.StartUnixServer(sockFile); err != nil {
+		return errors.As(err)
 	}
 	return nil
 }

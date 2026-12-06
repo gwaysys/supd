@@ -3,6 +3,7 @@ package ctl
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -24,9 +25,9 @@ func JsonOutput(data interface{}) {
 }
 
 type CtlCommand struct {
-	ServerUrl string `short:"s" long:"serverurl" description:"URL on which supervisord server is listening"`
-	User      string `short:"u" long:"user" description:"the user name"`
-	Password  string `short:"P" long:"password" description:"the password"`
+	ServerUrl string `short:"s" long:"serverurl" description:"unix socket URL on which supd is listening (default unix:///var/supd/supd.sock)"`
+	User      string `short:"u" long:"user" description:"deprecated and ignored: supd uses unix socket file permissions"`
+	Password  string `short:"P" long:"password" description:"deprecated and ignored: supd uses unix socket file permissions"`
 	Verbose   bool   `short:"v" long:"verbose" description:"Show verbose debug information"`
 	Encode    string `short:"o" long:"output" description:"set output encode for ctl command, value is txt or json, default is txt"`
 
@@ -101,43 +102,43 @@ func (x *CtlCommand) getServerUrl() string {
 			}
 		}
 	}
-	return "http://localhost:9002"
+	return "unix:///var/supd/supd.sock"
 }
 
-func (x *CtlCommand) getUser() string {
-	cfg, _ := svc.FindSupervisordConf()
-
-	if x.User != "" {
-		return x.User
-	} else if _, err := os.Stat(cfg); err == nil {
-		config := config.NewConfig(cfg)
-		config.Load()
-		if entry, ok := config.GetSupervisorctl(); ok {
-			user := entry.GetString("username", "")
-			return user
-		}
+// validateServerURL enforces the unix-only transport. A legacy http:// (or any
+// other scheme) serverurl must fail loudly instead of silently falling back to
+// a network dial.
+func validateServerURL(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("仅支持 unix socket，serverurl 为空")
 	}
-	return ""
-}
-
-func (x *CtlCommand) getPassword() string {
-	cfg, _ := svc.FindSupervisordConf()
-
-	if x.Password != "" {
-		return x.Password
-	} else if _, err := os.Stat(cfg); err == nil {
-		config := config.NewConfig(cfg)
-		config.Load()
-		if entry, ok := config.GetSupervisorctl(); ok {
-			password := entry.GetString("password", "")
-			return password
-		}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("仅支持 unix socket，serverurl 解析失败: %v", err)
 	}
-	return ""
+	if u.Scheme != "unix" {
+		return fmt.Errorf("仅支持 unix socket（形如 unix:///var/supd/supd.sock），不支持: %s", raw)
+	}
+	if u.Path == "" {
+		return fmt.Errorf("仅支持 unix socket 文件路径，serverurl 缺少路径: %s", raw)
+	}
+	return nil
 }
 
 func (x *CtlCommand) createRpcClient() *rpcclient.RPCClient {
-	rpcc := rpcclient.NewRPCClient(x.getServerUrl(), x.getUser(), x.getPassword(), x.Verbose)
+	serverurl := x.getServerUrl()
+	if err := validateServerURL(serverurl); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	if x.User != "" || x.Password != "" {
+		fmt.Fprintln(os.Stderr, "warning: -u/--user and -P/--password are ignored; supd only supports a unix socket and relies on its file permissions")
+	}
+	rpcc, err := rpcclient.NewRPCClient(serverurl, x.Verbose)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
 	return rpcc
 }
 

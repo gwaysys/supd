@@ -34,16 +34,12 @@ type Command struct {
 const supcScript = "#/bin/sh\n\nsudo supd ctl \"$@\"\n"
 
 // supdIni is the default <etc-path>/supd.ini written by `supd setup install`.
-// Kept byte-for-byte identical with cmd/supd/etc/supd/supd.ini.
-const supdIni = `#
-## Not need root auth
-#[inet_http_server]
-#port=127.0.0.1:9002
-#
-#[supervisorctl]
-#serverurl=http://127.0.0.1:9002
-
-# Need root auth when deploy in root
+// It configures the unix-socket RPC channel only; there is no inet/HTTP
+// section because [inet_http_server] is rejected at startup.
+const supdIni = `# supd only serves RPC over a unix domain socket.
+# The socket directory is created 0700 and the socket file 0600; the file
+# permissions are the access control. There is no TCP/HTTP listener and
+# [inet_http_server] is rejected at startup.
 [unix_http_server]
 file=/var/supd/supd.sock
 

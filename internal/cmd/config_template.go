@@ -5,16 +5,11 @@ import (
 )
 
 var config_template = `[unix_http_server]
-file=/tmp/supervisord.sock
-#chmod=not support
-#chown=not support
-username=test1
-password={SHA}82ab876d1387bfafe46cc1c8a2ef074eae50cb1d
-
-[inet_http_server]
-port=127.0.0.1:9002
-username=test1
-password=thepassword
+file=/var/supd/supd.sock
+#chmod/chown/username/password are not supported.
+#The socket directory is created 0700 and the socket file 0600; the file
+#permissions are the access control. There is no TCP/HTTP listener:
+#[inet_http_server] is rejected at startup.
 
 [supervisord]
 logfile=%(here)s/supervisord.log
@@ -107,9 +102,8 @@ events=PROCESS_STATE
 #result_handler=not support
 
 [supervisorctl]
-serverurl = unix:///tmp/supervisor.sock
-username = chris
-password = 123
+serverurl = unix:///var/supd/supd.sock
+#username/password are not supported: supd performs no HTTP authentication.
 #prompt = not support
 `
 

@@ -4,6 +4,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -47,8 +48,14 @@ func TestSupcScriptLiteral(t *testing.T) {
 }
 
 func TestSupdIniLiteral(t *testing.T) {
-	if len(supdIni) != 451 {
-		t.Fatalf("supdIni length = %d, want 451 (matches legacy cmd/supd/etc/supd/supd.ini)", len(supdIni))
+	if len(supdIni) != 537 {
+		t.Fatalf("supdIni length = %d, want 537", len(supdIni))
+	}
+	if strings.Contains(supdIni, "\n[inet_http_server]") {
+		t.Fatal("supdIni must not configure an [inet_http_server] TCP listener")
+	}
+	if !strings.Contains(supdIni, "serverurl=unix:///var/supd/supd.sock") {
+		t.Fatal("supdIni must point supervisorctl at the unix socket")
 	}
 }
 

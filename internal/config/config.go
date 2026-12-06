@@ -255,10 +255,15 @@ func (c *Config) GetSupervisord() (*ConfigEntry, bool) {
 	return entry, ok
 }
 
-// Get the inet_http_server configuration section
-func (c *Config) GetInetHttpServer() (*ConfigEntry, bool) {
-	entry, ok := c.entries["inet_http_server"]
-	return entry, ok
+// HasSection reports whether a section with the given name exists. The match
+// is case-insensitive, mirroring the ini loader's section lookup.
+func (c *Config) HasSection(name string) bool {
+	for section := range c.entries {
+		if strings.EqualFold(section, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Config) GetSupervisorctl() (*ConfigEntry, bool) {

@@ -1,7 +1,7 @@
 // Package svc owns the supervisor daemon implementation: the Supervisor
 // type that loads configuration, manages processes and exposes the RPC
-// service; the HTTP/RPC server that publishes it; the REST program API;
-// and the daemon-mode wrapper that double-forks the process.
+// service; the unix-socket RPC server that publishes it; and the
+// daemon-mode wrapper that double-forks the process.
 //
 // All of these used to live in the supd root package; they are extracted
 // here so the ctl/ package can import svc.Supervisor directly and so the

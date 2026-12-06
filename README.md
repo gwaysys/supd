@@ -96,11 +96,25 @@ command = /your/program args
 $ supervisord -c supervisor.conf
 ```
 # Run as daemon
-Add the inet interface in your configuration:
+
+supd exposes its control RPC on a **unix domain socket only**. There is no
+TCP/HTTP listener, no browser access and no basic auth: the socket file
+permissions are the access control.
+
 ```ini
-[inet_http_server]
-port=127.0.0.1:9002
+[unix_http_server]
+file=/var/supd/supd.sock
+
+[supervisorctl]
+serverurl=unix:///var/supd/supd.sock
 ```
+
+At startup supd creates the socket directory with mode `0700` (only when the
+directory is missing; an existing directory such as `/tmp` is never chmod-ed)
+and chmods the socket file to `0600`. Both steps are independent of umask, and
+the final path + mode are written to the log. Only the user that started supd
+(usually root) can talk to the socket; use `sudo supd ctl ...` when needed.
+
 then run
 ```shell
 $ supervisord -c supervisor.conf -d
@@ -124,11 +138,24 @@ $ supervisord ctl signal all
 $ supervisord ctl pid <process_name>
 ```
 
-the URL of supervisord in the "supervisor ctl" subcommand is dected in following order:
+the URL of supervisord in the "supervisor ctl" subcommand is detected in following order:
 
-- check if option -s or --serverurl is present, use this url
-- check if -c option is present and the "serverurl" in "supervisorctl" section is present, use the "serverurl" in section "supervisorctl"
-- return http://localhost:9002
+- check if option `-s` or `--serverurl` is present, use this url
+- check if the "serverurl" in the "supervisorctl" section of the discovered `supd.ini` is present, use it
+- return `unix:///var/supd/supd.sock`
+
+Only `unix://` URLs are accepted. Passing `http://...`, `tcp://...` or any
+other scheme makes `ctl` exit with an error (it never falls back to a network
+transport):
+
+```text
+$ supd ctl -s http://127.0.0.1:9002 status
+error: 仅支持 unix socket（形如 unix:///var/supd/supd.sock），不支持: http://127.0.0.1:9002
+```
+
+`-u/--user` and `-P/--password` are still parsed for backwards compatibility
+but ignored (a warning is printed); supd performs no HTTP authentication.
+
 
 # Check the version
 
@@ -140,14 +167,33 @@ $ supervisord version
 
 # Supported features
 
-## http server
+## unix socket RPC
 
-the unix socket & TCP http server is supported. Basic auth is supported.
+The control channel is a plain `net/rpc` server on a unix domain socket (the
+protocol `supervisorctl` historically spoke over its `unix_http_server`).
+TCP/HTTP listeners, browser access, the REST `/program/` endpoints, basic auth
+and TLS have been removed.
 
-The unix socket setting is in the "unix_http_server" section.
-The TCP http server setting is in "inet_http_server" section.
+- The unix socket is configured with `[unix_http_server] file=<path>`.
+- The socket directory is created `0700` and the socket file is chmod-ed to
+  `0600`; the file permissions are the access control (no username/password).
+- `[inet_http_server]` is a **startup error**: supd refuses to start rather
+  than silently opening a TCP port.
+- When `[unix_http_server]` is missing, no control socket is started and a
+  warning is logged.
 
-If both "inet_http_server" and "unix_http_server" is not configured in the configuration file, no http server will be started.
+### Migration notes
+
+- Remove `[inet_http_server]` and its `port=` / `username=` / `password=` keys.
+- Replace `[supervisorctl] serverurl=http://127.0.0.1:9002` with
+  `serverurl=unix:///var/supd/supd.sock` (or the path used by
+  `[unix_http_server] file=`).
+- Run `supd ctl` as the socket owner (usually root); the `0600` socket mode
+  intentionally blocks other users.
+- Restart supd after upgrading. The protocol on the socket changed from the
+  HTTP `CONNECT` handshake to a raw `net/rpc` stream, so an old daemon and a
+  new `supd ctl` (or vice versa) are not wire-compatible.
+
 
 ## supervisord information
 

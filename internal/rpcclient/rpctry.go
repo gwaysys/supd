@@ -1,14 +1,9 @@
 package rpcclient
 
 import (
-	"bufio"
 	"context"
-	"crypto/tls"
-	"fmt"
-	"io"
 	"log"
 	"net"
-	"net/http"
 	"net/rpc"
 	"net/url"
 	"sync"
@@ -17,68 +12,37 @@ import (
 	"github.com/gwaylib/errors"
 )
 
-const (
-	RPCPath = "/RPC2"
-)
-
+// Client is the RPC client used by `supd ctl`. Only unix domain sockets are
+// supported: the HTTP/TCP/TLS transports (and their basic-auth CONNECT
+// handshake) were removed on purpose.
 type Client interface {
 	Close() error
-	SetAuth(username, passwd string)
 	Call(ctx context.Context, serviceMethod string, args interface{}, reply interface{}) error
 }
 
 type rpcClient struct {
-	protocol string
-	url      *url.URL
-
-	user   string
-	passwd string
-
-	tlsCfg *tls.Config
+	url *url.URL
 
 	mux       sync.Mutex
 	connected bool
 	client    *rpc.Client
 }
 
-func NewClient(address string) Client {
+// NewClient builds a unix-socket RPC client. Any other scheme (http, https,
+// tcp, ...) is rejected so a misconfigured serverurl can never fall back to a
+// network transport.
+func NewClient(address string) (Client, error) {
 	u, err := url.Parse(address)
 	if err != nil {
-		panic(err)
+		return nil, errors.As(err, address)
 	}
-	return &rpcClient{
-		url: u,
+	if u.Scheme != "unix" {
+		return nil, errors.New("only unix socket is supported").As(address)
 	}
-}
-
-func NewHTTPClient(address string) Client {
-	u, err := url.Parse(address)
-	if err != nil {
-		panic(errors.As(err, address))
+	if u.Path == "" {
+		return nil, errors.New("unix socket path is empty").As(address)
 	}
-	return &rpcClient{
-		protocol: "http",
-		url:      u,
-	}
-}
-
-// protocol support http and tcp
-func NewTlsClient(protocol, address string, config *tls.Config) Client {
-	u, err := url.Parse(address)
-	if err != nil {
-		panic(err)
-	}
-	return &rpcClient{
-		protocol: protocol,
-		url:      u,
-		tlsCfg:   config,
-	}
-}
-
-// current support basic auth for http only.
-func (rc *rpcClient) SetAuth(user, passwd string) {
-	rc.user = user
-	rc.passwd = passwd
+	return &rpcClient{url: u}, nil
 }
 
 func (rc *rpcClient) Close() error {
@@ -86,7 +50,11 @@ func (rc *rpcClient) Close() error {
 	return nil
 }
 
-var connected = "200 Connected to Go RPC"
+// socketPath returns the filesystem path encoded in a unix:// URL.
+// unix:///var/supd/supd.sock parses as Host="" and Path="/var/supd/supd.sock".
+func (rc *rpcClient) socketPath() string {
+	return rc.url.Host + rc.url.Path
+}
 
 func (rc *rpcClient) conn() (*rpc.Client, error) {
 	rc.mux.Lock()
@@ -95,58 +63,15 @@ func (rc *rpcClient) conn() (*rpc.Client, error) {
 	if rc.connected {
 		return rc.client, nil
 	}
-	var conn net.Conn
-	var err error
-	switch rc.url.Scheme {
-	case "unix":
-		conn, err = net.DialTimeout("unix", rc.url.Host+rc.url.Path, 10*time.Second)
-		if err != nil {
-			return nil, errors.As(err, fmt.Sprintf("%+v", rc.url))
-		}
-	default:
-		conn, err = net.DialTimeout("tcp", rc.url.Host, 10*time.Second)
-		if err != nil {
-			return nil, errors.As(err, fmt.Sprintf("%+v", rc.url))
-		}
-	}
-	if rc.tlsCfg != nil {
-		conn = tls.Client(conn, rc.tlsCfg)
-	}
 
-	if rc.protocol == "http" {
-		// Require successful HTTP response
-		// before switching to RPC protocol.
-		req := &http.Request{
-			Method: "CONNECT",
-			Header: make(http.Header),
-		}
-		if len(rc.passwd) > 0 {
-			req.SetBasicAuth(rc.user, rc.passwd)
-			io.WriteString(conn, "CONNECT "+RPCPath+" HTTP/1.0\n"+"Authorization:"+req.Header.Get("Authorization")+"\n\n")
-		} else {
-			io.WriteString(conn, "CONNECT "+RPCPath+" HTTP/1.0\n\n")
-		}
-		resp, err := http.ReadResponse(bufio.NewReader(conn), req)
-		if err != nil {
-			conn.Close()
-			return nil, &net.OpError{
-				Op:   "dial-http",
-				Net:  rc.url.Scheme,
-				Addr: nil,
-				Err:  err,
-			}
-		}
-		if resp.Status != connected {
-			conn.Close()
-			return nil, errors.New("unexpected HTTP response: " + resp.Status)
-		}
-		// pass
+	path := rc.socketPath()
+	conn, err := net.DialTimeout("unix", path, 10*time.Second)
+	if err != nil {
+		return nil, errors.As(err, path)
 	}
 
 	rc.client = rpc.NewClient(conn)
-
 	rc.connected = true
-
 	return rc.client, nil
 }
 
@@ -180,7 +105,6 @@ func (rc *rpcClient) call(ctx context.Context, method string, args interface{}, 
 	case <-ctx.Done():
 		return ErrCallCanceled
 	}
-	return nil
 }
 
 const (
