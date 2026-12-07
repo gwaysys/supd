@@ -6,11 +6,11 @@
 // the directory is 0700 and every record is 0600, and the kernel UID /
 // file-permission boundary is what isolates users from each other.
 //
-// Unlike DPAPI/Keychain this store does NOT encrypt records at rest: the
-// only protection is the filesystem permission bits (plus whatever disk
-// encryption and service sandboxing the host provides). That trade-off is
-// deliberate: no extra dependency and no key-management problem, but the
-// same UID and root can read the files. See README "Secret store".
+// Unlike DPAPI/Keychain the default store does NOT encrypt records at
+// rest: the only protection is the filesystem permission bits. An
+// optional password layer (encrypted-v1) wraps a random DEK with a
+// PBKDF2-derived KEK and encrypts each record with AES-256-GCM. See
+// README "Secret store".
 package secret
 
 import (
@@ -20,7 +20,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 const (
@@ -77,6 +76,9 @@ func ValidateKey(key string) error {
 	}
 	if strings.HasSuffix(key, metaSuffix) {
 		return fmt.Errorf("密钥名不能以 %q 结尾（与元数据文件冲突）", metaSuffix)
+	}
+	if strings.HasPrefix(key, ".supd") || strings.HasPrefix(key, ".tmp-") {
+		return fmt.Errorf("密钥名不能使用保留前缀 .supd / .tmp-")
 	}
 	for i := 0; i < len(key); i++ {
 		c := key[i]
@@ -139,6 +141,15 @@ func (s *Store) Add(key string, data []byte, force bool) (path string, created b
 		return "", false, describeStoreError(s.Dir, err)
 	}
 	defer h.close()
+	h.lock()
+	defer h.unlock()
+
+	// Plaintext writes are forbidden once a store is encrypted.
+	if _, err := readMarker(h); err == nil {
+		return "", false, ErrStoreEncrypted
+	} else if err != ErrNotEncrypted {
+		return "", false, err
+	}
 
 	exists, err := h.exists(key)
 	if err != nil {
@@ -147,24 +158,10 @@ func (s *Store) Add(key string, data []byte, force bool) (path string, created b
 	if exists && !force {
 		return "", false, ErrExists
 	}
-
-	now := time.Now().UTC().Format(time.RFC3339)
-	m := Meta{Schema: 1, CreatedAt: now, UpdatedAt: now, Version: 1}
-	if old, ok := loadMeta(h, key); ok {
-		if old.CreatedAt != "" {
-			m.CreatedAt = old.CreatedAt
-		}
-		m.Version = old.Version + 1
-	}
-
 	if err := h.write(key, data); err != nil {
 		return "", false, err
 	}
-	// Metadata is auxiliary: a failure here must not destroy a secret
-	// that was written successfully.
-	if b, jerr := json.Marshal(m); jerr == nil {
-		_ = h.write(key+metaSuffix, append(b, '\n'))
-	}
+	bumpMeta(h, key)
 	return filepath.Join(s.Dir, key), !exists, nil
 }
 
@@ -179,7 +176,20 @@ func (s *Store) Get(key string) ([]byte, error) {
 		return nil, describeStoreError(s.Dir, err)
 	}
 	defer h.close()
-	return h.read(key)
+	if _, err := readMarker(h); err == nil {
+		return nil, ErrStoreEncrypted
+	} else if err != ErrNotEncrypted {
+		return nil, err
+	}
+	data, err := h.read(key)
+	if err != nil {
+		return nil, err
+	}
+	if isEncryptedRecord(data) {
+		ZeroBytes(data)
+		return nil, ErrMarkerMissing
+	}
+	return data, nil
 }
 
 // Exists reports whether key has a data file, applying the same path
@@ -214,12 +224,23 @@ func (s *Store) Del(key string, ignoreMissing bool) error {
 		return describeStoreError(s.Dir, err)
 	}
 	defer h.close()
+	h.lock()
+	defer h.unlock()
 
 	err = h.remove(key)
-	if err == ErrNotExist && ignoreMissing {
-		return nil
+	if err == ErrNotExist {
+		if ignoreMissing {
+			return nil
+		}
+		return err
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	// Metadata is auxiliary; a missing/broken sidecar must not fail the
+	// delete that already succeeded.
+	_ = h.remove(key + metaSuffix)
+	return nil
 }
 
 func describeStoreError(dir string, err error) error {
@@ -270,5 +291,8 @@ type storeHandle interface {
 	read(name string) ([]byte, error)
 	write(name string, data []byte) error
 	remove(name string) error
+	list() ([]string, error)
+	lock()
+	unlock()
 	close() error
 }

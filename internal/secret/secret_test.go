@@ -3,6 +3,7 @@ package secret
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io/ioutil"
 	"os"
 	"path/filepath"
@@ -413,5 +414,295 @@ func TestDelRejectsWrongFilePerm(t *testing.T) {
 	}
 	if err := s.Del("k", false); err != nil {
 		t.Fatalf("Del after restoring 0600: %v", err)
+	}
+}
+
+func TestPBKDF2Vectors(t *testing.T) {
+	cases := []struct {
+		password string
+		salt     string
+		iter     int
+		want     string
+	}{
+		{"password", "salt", 1, "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"},
+		{"password", "salt", 2, "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"},
+		{"password", "salt", 4096, "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"},
+	}
+	for _, c := range cases {
+		got := pbkdf2Key([]byte(c.password), []byte(c.salt), c.iter, 32)
+		if fmt.Sprintf("%x", got) != c.want {
+			t.Errorf("pbkdf2(%q,%q,%d) = %x, want %s", c.password, c.salt, c.iter, got, c.want)
+		}
+	}
+}
+
+func TestValidateKeyReservedPrefixes(t *testing.T) {
+	for _, k := range []string{".supd", ".supd-store.json", ".tmp-x"} {
+		if err := ValidateKey(k); err == nil {
+			t.Errorf("ValidateKey(%q) should reject a reserved prefix", k)
+		}
+	}
+}
+
+func TestEncryptedRoundTrip(t *testing.T) {
+	s, dir := newTestStore(t)
+	defer cleanupStore(t, dir)
+	vault, err := s.InitEncryption([]byte("pw"), &KDFOptions{Iterations: 1000})
+	if err != nil {
+		t.Fatalf("InitEncryption: %v", err)
+	}
+	payload := []byte("encrypted\x00secret\n")
+	if _, _, err := vault.Add("k", payload, false); err != nil {
+		vault.Close()
+		t.Fatal(err)
+	}
+	vault.Close()
+
+	if enc, err := s.IsEncrypted(); err != nil || !enc {
+		t.Fatalf("IsEncrypted = %v, %v", enc, err)
+	}
+	markerPath := filepath.Join(dir, markerName)
+	fi, err := os.Stat(markerPath)
+	if err != nil {
+		t.Fatalf("marker: %v", err)
+	}
+	if fi.Mode().Perm() != 0600 {
+		t.Fatalf("marker mode = %04o, want 0600", fi.Mode().Perm())
+	}
+	raw, err := ioutil.ReadFile(filepath.Join(dir, "k"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, payload) {
+		t.Fatal("record file leaks the plaintext")
+	}
+	markerRaw, _ := ioutil.ReadFile(markerPath)
+	if bytes.Contains(markerRaw, []byte("pw")) {
+		t.Fatal("marker must not contain the password")
+	}
+
+	vault, err = s.Unlock([]byte("pw"))
+	if err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+	defer vault.Close()
+	got, err := vault.Get("k")
+	if err != nil {
+		t.Fatalf("Vault.Get: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("decrypted bytes differ: %q", got)
+	}
+
+	if _, err := s.Unlock([]byte("wrong")); err != ErrBadPassword {
+		t.Fatalf("wrong password = %v, want ErrBadPassword", err)
+	}
+}
+
+func TestEncryptionRandomNonce(t *testing.T) {
+	s, dir := newTestStore(t)
+	defer cleanupStore(t, dir)
+	vault, err := s.InitEncryption([]byte("pw"), &KDFOptions{Iterations: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := vault.Add("a", []byte("same"), false); err != nil {
+		vault.Close()
+		t.Fatal(err)
+	}
+	if _, _, err := vault.Add("b", []byte("same"), false); err != nil {
+		vault.Close()
+		t.Fatal(err)
+	}
+	vault.Close()
+	a, _ := ioutil.ReadFile(s.Path("a"))
+	b, _ := ioutil.ReadFile(s.Path("b"))
+	if bytes.Equal(a, b) {
+		t.Fatal("two encryptions of the same plaintext must differ")
+	}
+}
+
+func TestMarkerTamperRejected(t *testing.T) {
+	s, dir := newTestStore(t)
+	defer cleanupStore(t, dir)
+	vault, err := s.InitEncryption([]byte("pw"), &KDFOptions{Iterations: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault.Close()
+
+	markerPath := filepath.Join(dir, markerName)
+	raw, _ := ioutil.ReadFile(markerPath)
+	var f markerFile
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	// Flip one byte of the wrapped DEK: the AEAD tag must fail.
+	dek, _ := decodeB64("wrapped_dek", f.WrappedDEK)
+	dek[len(dek)-1] ^= 0xff
+	f.WrappedDEK = b64(dek)
+	tampered, _ := json.Marshal(f)
+	if err := ioutil.WriteFile(markerPath, tampered, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Unlock([]byte("pw")); err != ErrBadPassword {
+		t.Fatalf("tampered marker unlock = %v, want ErrBadPassword", err)
+	}
+}
+
+func TestRecordTamperRejected(t *testing.T) {
+	s, dir := newTestStore(t)
+	defer cleanupStore(t, dir)
+	vault, err := s.InitEncryption([]byte("pw"), &KDFOptions{Iterations: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := vault.Add("k", []byte("v"), false); err != nil {
+		vault.Close()
+		t.Fatal(err)
+	}
+	path := s.Path("k")
+	raw, _ := ioutil.ReadFile(path)
+	raw[len(raw)-1] ^= 0xff
+	if err := ioutil.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vault.Get("k"); err != ErrRecordCorrupt {
+		t.Fatalf("tampered record = %v, want ErrRecordCorrupt", err)
+	}
+	vault.Close()
+
+	vault, _ = s.Unlock([]byte("pw"))
+	defer vault.Close()
+	if _, err := vault.Get("k"); err != ErrRecordCorrupt {
+		t.Fatalf("tampered record after re-unlock = %v", err)
+	}
+}
+
+func TestPlaintextRecordInEncryptedStoreRejected(t *testing.T) {
+	s, dir := newTestStore(t)
+	defer cleanupStore(t, dir)
+	vault, err := s.InitEncryption([]byte("pw"), &KDFOptions{Iterations: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vault.Close()
+	if err := ioutil.WriteFile(filepath.Join(dir, "plain"), []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vault.Get("plain"); err != ErrPlaintextRecord {
+		t.Fatalf("plaintext record = %v, want ErrPlaintextRecord", err)
+	}
+}
+
+func TestStoreRejectsPlaintextAfterEncryption(t *testing.T) {
+	s, dir := newTestStore(t)
+	defer cleanupStore(t, dir)
+	vault, err := s.InitEncryption([]byte("pw"), &KDFOptions{Iterations: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault.Close()
+	if _, _, err := s.Add("k", []byte("v"), false); err != ErrStoreEncrypted {
+		t.Fatalf("Store.Add on encrypted store = %v, want ErrStoreEncrypted", err)
+	}
+	if _, err := s.Get("k"); err != ErrStoreEncrypted {
+		t.Fatalf("Store.Get on encrypted store = %v, want ErrStoreEncrypted", err)
+	}
+}
+
+func TestMigrateAndRekey(t *testing.T) {
+	s, dir := newTestStore(t)
+	defer cleanupStore(t, dir)
+	if _, _, err := s.Add("a", []byte("one"), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Add("b", []byte("two"), false); err != nil {
+		t.Fatal(err)
+	}
+	if enc, _ := s.IsEncrypted(); enc {
+		t.Fatal("legacy store should not be encrypted")
+	}
+	converted, already, err := s.Migrate([]byte("pw"), &KDFOptions{Iterations: 1000})
+	if err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if converted != 2 || already != 0 {
+		t.Fatalf("Migrate = %d/%d, want 2/0", converted, already)
+	}
+	if _, err := s.Get("a"); err != ErrStoreEncrypted {
+		t.Fatalf("plaintext Get after migrate = %v", err)
+	}
+	converted, already, err = s.Migrate([]byte("pw"), &KDFOptions{Iterations: 1000})
+	if err != nil || converted != 0 || already != 2 {
+		t.Fatalf("second Migrate = %d/%d, %v", converted, already, err)
+	}
+
+	vault, err := s.Unlock([]byte("pw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := vault.Get("a"); string(got) != "one" {
+		t.Fatalf("a = %q", got)
+	}
+	vault.Close()
+
+	before, _ := ioutil.ReadFile(s.Path("a"))
+	if err := s.Rekey([]byte("pw"), []byte("new")); err != nil {
+		t.Fatalf("Rekey: %v", err)
+	}
+	after, _ := ioutil.ReadFile(s.Path("a"))
+	if !bytes.Equal(before, after) {
+		t.Fatal("rekey must not rewrite records")
+	}
+	if _, err := s.Unlock([]byte("pw")); err != ErrBadPassword {
+		t.Fatalf("old password after rekey = %v", err)
+	}
+	vault, err = s.Unlock([]byte("new"))
+	if err != nil {
+		t.Fatalf("new password after rekey: %v", err)
+	}
+	defer vault.Close()
+	if got, _ := vault.Get("b"); string(got) != "two" {
+		t.Fatalf("b after rekey = %q", got)
+	}
+}
+
+func TestMarkerMissingForEncryptedRecord(t *testing.T) {
+	s, dir := newTestStore(t)
+	defer cleanupStore(t, dir)
+	vault, err := s.InitEncryption([]byte("pw"), &KDFOptions{Iterations: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := vault.Add("k", []byte("v"), false); err != nil {
+		vault.Close()
+		t.Fatal(err)
+	}
+	vault.Close()
+	if err := os.Remove(filepath.Join(dir, markerName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get("k"); err != ErrMarkerMissing {
+		t.Fatalf("Store.Get without marker = %v, want ErrMarkerMissing", err)
+	}
+}
+
+func TestEmptyPasswordRejected(t *testing.T) {
+	s, dir := newTestStore(t)
+	defer cleanupStore(t, dir)
+	if _, err := s.InitEncryption(nil, &KDFOptions{Iterations: 1000}); err != ErrEmptyPassword {
+		t.Fatalf("InitEncryption empty = %v", err)
+	}
+	vault, err := s.InitEncryption([]byte("pw"), &KDFOptions{Iterations: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault.Close()
+	if _, err := s.Unlock(nil); err != ErrEmptyPassword {
+		t.Fatalf("Unlock empty = %v", err)
+	}
+	if err := s.Rekey([]byte("pw"), nil); err != ErrEmptyPassword {
+		t.Fatalf("Rekey empty = %v", err)
 	}
 }

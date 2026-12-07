@@ -9,6 +9,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
@@ -160,11 +161,6 @@ func (h *unixStore) read(name string) ([]byte, error) {
 var tmpSeq uint64
 
 func (h *unixStore) write(name string, data []byte) error {
-	// Serialize writers through this store. Atomic rename already gives
-	// last-writer-wins semantics; flock avoids a meta/version race.
-	_ = unix.Flock(h.fd, unix.LOCK_EX)
-	defer unix.Flock(h.fd, unix.LOCK_UN)
-
 	tmp := fmt.Sprintf(".tmp-%s-%d-%d", name, os.Getpid(), atomic.AddUint64(&tmpSeq, 1))
 	fd, err := h.createTemp(tmp)
 	if err != nil {
@@ -233,8 +229,6 @@ func (h *unixStore) remove(name string) error {
 		return fmt.Errorf("密钥文件 %s 不安全: %v", name, err)
 	}
 
-	_ = unix.Flock(h.fd, unix.LOCK_EX)
-	defer unix.Flock(h.fd, unix.LOCK_UN)
 	if err := unix.Unlinkat(h.fd, name, 0); err != nil {
 		unix.Close(fd)
 		if err == unix.ENOENT {
@@ -247,4 +241,27 @@ func (h *unixStore) remove(name string) error {
 		return fmt.Errorf("同步密钥目录失败: %v", err)
 	}
 	return nil
+}
+
+// lock takes an advisory exclusive lock on the store directory for a
+// compound read-modify-write operation (marker init, record add, migrate,
+// rekey). Reads stay lock-free because rename is atomic.
+func (h *unixStore) lock() { _ = unix.Flock(h.fd, unix.LOCK_EX) }
+
+func (h *unixStore) unlock() { _ = unix.Flock(h.fd, unix.LOCK_UN) }
+
+func (h *unixStore) list() ([]string, error) {
+	fd, err := unix.Openat(h.fd, ".",
+		unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("打开密钥目录 %s 失败: %v", h.dir, err)
+	}
+	f := os.NewFile(uintptr(fd), h.dir)
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return nil, fmt.Errorf("列出密钥目录 %s 失败: %v", h.dir, err)
+	}
+	sort.Strings(names)
+	return names, nil
 }

@@ -637,4 +637,12 @@ func Register(parser *flags.Parser) {
 		"delete a stored secret",
 		"delete a stored secret and fsync the store directory",
 		&passDelCommand)
+	ctlCmd.AddCommand("pass-migrate",
+		"encrypt legacy plaintext records",
+		"initialize or unlock the encrypted store and encrypt every plaintext record",
+		&passMigrateCommand)
+	ctlCmd.AddCommand("pass-rekey",
+		"change the store password",
+		"re-wrap the store DEK with a new password (records are not rewritten)",
+		&passRekeyCommand)
 }

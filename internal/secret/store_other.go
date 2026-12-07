@@ -8,6 +8,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"sort"
 )
 
 // osStore is the portable fallback for platforms without openat(2).
@@ -131,4 +132,22 @@ func syncDir(dir string) error {
 	}
 	defer d.Close()
 	return d.Sync()
+}
+
+func (h *osStore) lock() {}
+
+func (h *osStore) unlock() {}
+
+func (h *osStore) list() ([]string, error) {
+	f, err := os.Open(h.dir)
+	if err != nil {
+		return nil, fmt.Errorf("打开密钥目录 %s 失败: %v", h.dir, err)
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return nil, fmt.Errorf("列出密钥目录 %s 失败: %v", h.dir, err)
+	}
+	sort.Strings(names)
+	return names, nil
 }

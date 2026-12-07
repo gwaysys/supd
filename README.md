@@ -79,8 +79,9 @@ or network, and is never written to a log.
 - One file per key, mode `0600`; an optional `<key>.meta` JSON sidecar
   records `created_at` / `updated_at` / `version` and contains **no**
   plaintext.
-- Key whitelist `[A-Za-z0-9._-]{1,64}`; `.`/`..`, separators, whitespace
-  and the reserved `.meta` suffix are rejected.
+- Key whitelist `[A-Za-z0-9._-]{1,64}`; `.`/`..`, separators, whitespace,
+  the reserved `.meta` suffix and the `.supd` / `.tmp-` prefixes are
+  rejected (the prefixes protect the marker and temporary files).
 - Writes are atomic: temp file in the same directory (0600) -> write ->
   `fsync` -> `chmod 0600` -> `rename` -> `fsync(directory)`.
 - Reads and deletes verify the directory (`0700`, owner), the file
@@ -113,18 +114,75 @@ kept in shell history. `pass-add` therefore has no positional or flag
 value for the secret. Piped/`--fd` input is stored byte for byte; TTY
 input drops the Enter key's newline. Empty input is rejected.
 
+## Password-protected store (`encrypted-v1`)
+
+Encryption is opt-in per store and follows the keyring / DPAPI pattern:
+a random 32-byte data key (DEK) encrypts each record with AES-256-GCM,
+and the DEK is wrapped by a key derived from your password with
+PBKDF2-HMAC-SHA256 (210000 iterations, random salt). The wrapped DEK and
+KDF parameters live in `.supd-store.json` (0600); the password itself is
+never stored. "Unlock" means the wrapped DEK passes its GCM tag, so a
+wrong password fails authentication — there is no `/etc/shadow` or PAM
+check, and no new dependency.
+
+```text
+# the first encrypted write initializes the store (password asked twice)
+sudo supd ctl pass-add db.pass
+
+# migrate an existing plaintext store (v1.5.x); ask twice when creating
+# the marker, once when the marker already exists
+sudo supd ctl pass-migrate
+
+# change the password: re-wraps the DEK, records are not rewritten
+sudo supd ctl pass-rekey
+
+# non-interactive: password from an inherited fd (one line, or two on init)
+sudo supd ctl pass-get --password-fd 3 db.pass 3</root/pw
+```
+
+Password sources: a TTY no-echo prompt, or `--password-fd` (plus
+`--old-password-fd` / `--new-password-fd` for rekey). Passwords are never
+accepted as argv or environment variables. When the secret itself arrives
+on a pipe, the password prompt is read from `/dev/tty` (or
+`--password-fd`), never from the secret stream. `pass-get` on a legacy
+plaintext store prints a warning and suggests `pass-migrate`; once the
+marker exists, plaintext records are refused.
+
+Operational notes:
+
+- losing the password means losing the data; `pass-rekey` needs the old
+  password;
+- changing the OS login password does not rekey this store;
+- `pass-rekey` re-wraps the same DEK. Rotating the DEK itself requires
+  decrypting and re-adding the records (not implemented yet);
+- using the login password is allowed, but a separate strong passphrase
+  is preferable: an attacker who copies the marker and records can
+  brute-force the password offline (PBKDF2 slows this down; it does not
+  prevent it);
+- `pass-del` does not require the password (it reveals no plaintext), and
+  the marker is only removed by `setup clean --purge-secret`.
+
 ## Security model
 
-This store follows the isolation principle of the OS credential vaults:
+The store follows the isolation principle of the OS credential vaults:
 one store belongs to one account (`0700`), records are `0600`, and the
 kernel UID / ACL boundary keeps other users out. Like Linux Secret
 Service collections and per-user Keychains there is one namespace per
-account; unlike DPAPI/Keychain there is **no encryption at rest**:
+account. There are two data modes:
 
-- only file permissions protect the data; same-UID processes and root
-  can read it (root is the trusted system administrator, comparable to
-  the macOS System keychain). Use full-disk encryption, keep the host
-  patched and rely on service sandboxing;
+- **plaintext (legacy / not yet migrated)**: only file permissions
+  protect the data; same-UID processes and root can read it. Use
+  full-disk encryption, keep the host patched and rely on service
+  sandboxing;
+- **encrypted-v1**: records are AES-256-GCM ciphertext and the DEK is
+  wrapped by the password. Without the password, a same-UID process or
+  an offline copy of the store cannot read the plaintext. Root can still
+  ptrace/keylog an unlocked process or read its memory while the DEK is
+  live; an attacker with the same UID can delete or replace files
+  (confidentiality, not integrity, is protected).
+
+In both modes:
+
 - a non-root caller whose UID differs from the store owner is rejected
   with an explicit error. For several service accounts give each one its
   own `SUPD_SECRET_DIR`; never share a store between accounts;
@@ -147,11 +205,13 @@ ReadWritePaths=/var/supd
 `setup clean` keeps the secret store by default; `setup clean
 --purge-secret` asks for a literal `yes` before deleting it.
 
-For program integration, either let the program read the record file
-directly (same account, `0600`), or hand the secret to the process at
-startup through a root-owned `0600` `EnvironmentFile=` rendered outside
-supd, or through a wrapper that pipes `pass-get` into the child. Do not
-write secrets into config files or logs.
+For program integration, a plaintext store can be read directly by the
+program (same account, `0600`), or the secret can be handed to the
+process at startup through a root-owned `0600` `EnvironmentFile=`
+rendered outside supd, or through a wrapper that pipes `pass-get` into
+the child. An encrypted store cannot be read directly: the wrapper must
+supply the password at startup (`--password-fd`) or the program keeps its
+own credential source. Do not write secrets into config files or logs.
 
 首先感谢原作者们的贡献, 以下是原项目文档，[ochinchina/supervisor](https://github.com/ochinchina/supervisord)。
 ======================================================================================
