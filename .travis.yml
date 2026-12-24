@@ -3,10 +3,10 @@ language: go
 go:
   - "1.10.x"
 
-env:
-  - GO111MODULE=off
-
 install: true
+
+script:
+  - make build
 
 after_script:
   - go get -v github.com/alecthomas/gometalinter/...
