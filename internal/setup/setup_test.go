@@ -38,12 +38,15 @@ func setenv(k, v string) func() {
 }
 
 func TestSupcScriptLiteral(t *testing.T) {
-	want := "#/bin/sh\n\nsudo supd ctl \"$@\"\n"
+	want := "#/bin/sh\n\nsupd ctl \"$@\"\n"
 	if supcScript != want {
 		t.Fatalf("supcScript mismatch:\n got %q\nwant %q", supcScript, want)
 	}
-	if len(supcScript) != 29 {
-		t.Fatalf("supcScript length = %d, want 29 (matches legacy bin/supc)", len(supcScript))
+	if len(supcScript) != 24 {
+		t.Fatalf("supcScript length = %d, want 24 (no embedded sudo)", len(supcScript))
+	}
+	if strings.Contains(supcScript, "sudo") {
+		t.Fatalf("supcScript must not embed sudo: %q", supcScript)
 	}
 }
 
@@ -137,10 +140,47 @@ func TestTrim(t *testing.T) {
 	}
 }
 
-func TestHasTTY(t *testing.T) {
-	// We can't usefully assert true/false here because tests are usually non-tty;
-	// just make sure the function returns without panicking.
-	_ = hasTTY()
+func TestPlanElevation(t *testing.T) {
+	none := func(string) (string, error) { return "", os.ErrNotExist }
+	has := func(string) (string, error) { return "/usr/bin/pkexec", nil }
+
+	if p := planElevation(0, false, none); p.kind != elevRun {
+		t.Fatalf("root: kind=%q want %q", p.kind, elevRun)
+	}
+	if p := planElevation(1000, false, has); p.kind != elevPkexec || p.path != "/usr/bin/pkexec" {
+		t.Fatalf("non-root with pkexec: %+v", p)
+	}
+	if p := planElevation(1000, false, none); p.kind != elevDenied {
+		t.Fatalf("non-root without pkexec: kind=%q want %q", p.kind, elevDenied)
+	}
+	if p := planElevation(1000, true, has); p.kind != elevFailed {
+		t.Fatalf("re-entered non-root: kind=%q want %q", p.kind, elevFailed)
+	}
+}
+
+func TestElevationArgs(t *testing.T) {
+	env := map[string]string{
+		sourceEnvName: "/opt/supd",
+		forceEnvName:  "1",
+	}
+	getenv := func(k string) string { return env[k] }
+	args := elevationArgs("/usr/local/bin/supd", "install", "/opt/bin", "/etc/supd", getenv)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"env " + elevatedEnvName + "=1",
+		sourceEnvName + "=/opt/supd",
+		forceEnvName + "=1",
+		"/usr/local/bin/supd setup install",
+		"--bin-path /opt/bin",
+		"--etc-path /etc/supd",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("elevationArgs missing %q: %v", want, args)
+		}
+	}
+	if strings.Contains(joined, dryRunEnvName+"=") {
+		t.Fatalf("unset dry-run env leaked: %v", args)
+	}
 }
 
 func TestSetupExecuteUsage(t *testing.T) {

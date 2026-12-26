@@ -30,8 +30,8 @@ type Command struct {
 }
 
 // supcScript is the literal content written to <bin-path>/supc by `supd setup install`.
-// Keep this byte-for-byte identical with the historical bin/supc wrapper.
-const supcScript = "#/bin/sh\n\nsudo supd ctl \"$@\"\n"
+// It intentionally carries no privilege escalation: ctl commands run as the caller.
+const supcScript = "#/bin/sh\n\nsupd ctl \"$@\"\n"
 
 // supdIni is the default <etc-path>/supd.ini written by `supd setup install`.
 // It configures the unix-socket RPC channel only; there is no inet/HTTP
@@ -94,12 +94,13 @@ var handlers = map[string]func(op, src, binPath, etcPath string) error{}
 
 // Default install paths, kept aligned with the original install_bin.sh.
 const (
-	BinPath  = "/usr/local/bin"
-	EtcPath  = "/etc/supd"
-	usrBin   = "/usr/bin"
-	dryRunEnvName = "SUPD_SETUP_DRYRUN"
-	sourceEnvName = "SUPD_SETUP_SOURCE"
-	forceEnvName  = "SUPD_SETUP_FORCE_INSTALL"
+	BinPath         = "/usr/local/bin"
+	EtcPath         = "/etc/supd"
+	usrBin          = "/usr/bin"
+	dryRunEnvName   = "SUPD_SETUP_DRYRUN"
+	sourceEnvName   = "SUPD_SETUP_SOURCE"
+	forceEnvName    = "SUPD_SETUP_FORCE_INSTALL"
+	elevatedEnvName = "SUPD_SETUP_ELEVATED" // 防提权重入：由 pkexec 子进程继承
 )
 
 // envKind returns "darwin" / "systemd" / "" depending on runtime OS and the
@@ -191,52 +192,116 @@ func isForceInstall() bool {
 	return os.Getenv(forceEnvName) == "1"
 }
 
-// sudoExec runs a privileged command. As root it executes directly; otherwise it
-// shells out to `sudo -E` with stdin/stdout/stderr attached so the password prompt
-// works on a real tty. Non-tty + non-root callers are rejected up-front to mirror
-// the failure mode of the original shell scripts in CI environments.
-func sudoExec(name string, args ...string) error {
+// privilegedExec runs a command that needs root. Callers must already be root:
+// Execute elevates through polkit's pkexec before any handler runs, and this
+// helper never shells out to sudo (not every system ships sudo).
+func privilegedExec(name string, args ...string) error {
 	if isDryRun() {
 		log.Printf("[dry-run] would exec: %s %v", name, args)
 		return nil
 	}
-	if os.Geteuid() == 0 {
-		cmd := exec.Command(name, args...)
-		return cmd.Run()
-	}
-	full := append([]string{"-E", name}, args...)
-	cmd := exec.Command("sudo", full...)
+	cmd := exec.Command(name, args...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
 }
 
-// hasTTY reports whether stdin is attached to an interactive terminal.
-// Used to short-circuit sudo password prompts in CI / docker builds.
-func hasTTY() bool {
-	fi, err := os.Stdin.Stat()
-	if err != nil {
-		return false
-	}
-	return (fi.Mode() & os.ModeCharDevice) != 0
+// elevation kinds returned by planElevation.
+const (
+	elevRun    = "run"    // already root
+	elevPkexec = "pkexec" // non-root, pkexec available -> re-exec self as root
+	elevDenied = "denied" // non-root, no pkexec -> ask the user to re-run as root
+	elevFailed = "failed" // re-entered via pkexec but still not root
+)
+
+type elevationPlan struct {
+	kind string
+	path string // pkexec path when kind == elevPkexec
 }
 
-// copyAsRoot copies src to dst by delegating to `sudo cp -f`. Used for paths under
-// the bin-path / etc-path / systemd unit location that require root.
+// planElevation decides how a setup invocation reaches root. It mirrors what
+// systemctl relies on (polkit authorization): the only built-in elevator is
+// polkit's pkexec, which authenticates the caller through a polkit agent and
+// never asks for a sudo password. Kept pure for testability.
+func planElevation(euid int, elevated bool, lookPath func(string) (string, error)) elevationPlan {
+	if euid == 0 {
+		return elevationPlan{kind: elevRun}
+	}
+	if elevated {
+		return elevationPlan{kind: elevFailed}
+	}
+	if p, err := lookPath("pkexec"); err == nil && p != "" {
+		return elevationPlan{kind: elevPkexec, path: p}
+	}
+	return elevationPlan{kind: elevDenied}
+}
+
+// elevationArgs rebuilds the `setup <op>` argv passed to pkexec. pkexec strips
+// the environment, so SUPD_SETUP_* knobs are forwarded explicitly via `env`.
+func elevationArgs(self, op, binPath, etcPath string, getenv func(string) string) []string {
+	args := []string{"env", elevatedEnvName + "=1"}
+	for _, k := range []string{dryRunEnvName, sourceEnvName, forceEnvName} {
+		if v := getenv(k); v != "" {
+			args = append(args, k+"="+v)
+		}
+	}
+	args = append(args, self, "setup", op)
+	if binPath != "" {
+		args = append(args, "--bin-path", binPath)
+	}
+	if etcPath != "" {
+		args = append(args, "--etc-path", etcPath)
+	}
+	return args
+}
+
+// runElevated re-executes this binary as root through pkexec and waits for it.
+func runElevated(pkexecPath, op, binPath, etcPath string) error {
+	self, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("cannot locate current executable for elevation: %v", err)
+	}
+	cmd := exec.Command(pkexecPath, elevationArgs(self, op, binPath, etcPath, os.Getenv)...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("root elevation via pkexec failed: %v", err)
+	}
+	return nil
+}
+
+// rootHint returns a copy-pasteable command for running as root when no
+// polkit/pkexec is available.
+func rootHint(op, binPath, etcPath string) string {
+	self, err := os.Executable()
+	if err != nil || self == "" {
+		self = "supd"
+	}
+	cmd := self + " setup " + op
+	if binPath != "" {
+		cmd += " --bin-path " + binPath
+	}
+	if etcPath != "" {
+		cmd += " --etc-path " + etcPath
+	}
+	return "su -c '" + cmd + "'"
+}
+
+// copyAsRoot copies src to dst with cp -f (caller must be root).
 func copyAsRoot(src, dst string) error {
 	if isDryRun() {
-		log.Printf("[dry-run] would sudo cp %s %s", src, dst)
+		log.Printf("[dry-run] would cp %s %s", src, dst)
 		return nil
 	}
-	return sudoExec("cp", "-f", src, dst)
+	return privilegedExec("cp", "-f", src, dst)
 }
 
-// writeAsRoot writes data to dst with mode via a temp file + sudo cp. Used for
-// inline unit files like /lib/systemd/system/supd.service.
+// writeAsRoot writes data to dst with mode via a temp file + cp -f (caller must be root).
 func writeAsRoot(dst string, data []byte, mode os.FileMode) error {
 	if isDryRun() {
-		log.Printf("[dry-run] would sudo tee %s (%d bytes, mode=%v)", dst, len(data), mode)
+		log.Printf("[dry-run] would write %s (%d bytes, mode=%v)", dst, len(data), mode)
 		return nil
 	}
 	// 使用 ioutil.TempFile 而非 os.CreateTemp，保持与 go1.10 工具链兼容。
@@ -257,16 +322,16 @@ func writeAsRoot(dst string, data []byte, mode os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return sudoExec("cp", "-f", tmpName, dst)
+	return privilegedExec("cp", "-f", tmpName, dst)
 }
 
-// mkdirAsRoot creates a directory tree with the given mode via `sudo mkdir -p`.
+// mkdirAsRoot creates a directory tree via mkdir -p (caller must be root).
 func mkdirAsRoot(dir string, mode os.FileMode) error {
 	if isDryRun() {
-		log.Printf("[dry-run] would sudo mkdir -p %s (mode=%v)", dir, mode)
+		log.Printf("[dry-run] would mkdir -p %s (mode=%v)", dir, mode)
 		return nil
 	}
-	return sudoExec("mkdir", "-p", dir)
+	return privilegedExec("mkdir", "-p", dir)
 }
 
 // needsWrite reports whether dst is missing or empty, in which case a補齐式
@@ -373,13 +438,13 @@ func upgradeBin(src, installBinPath string) error {
 // matching the historical "need remove '$install_etc_path' by manully" behavior.
 func cleanBin(installBinPath string) error {
 	if isDryRun() {
-		log.Printf("[dry-run] would sudo rm -f %s/supd %s/supc", installBinPath, installBinPath)
+		log.Printf("[dry-run] would rm -f %s/supd %s/supc", installBinPath, installBinPath)
 		log.Printf("[dry-run] /etc/supd must be removed manually")
 		return nil
 	}
 	// Best-effort: ignore individual rm failures so partial installs can still be cleaned.
-	_ = sudoExec("rm", "-f", filepath.Join(installBinPath, "supd"))
-	_ = sudoExec("rm", "-f", filepath.Join(installBinPath, "supc"))
+	_ = privilegedExec("rm", "-f", filepath.Join(installBinPath, "supd"))
+	_ = privilegedExec("rm", "-f", filepath.Join(installBinPath, "supc"))
 	fmt.Printf("Clean bin done, need remove '%s' by manully.\n", EtcPath)
 	return nil
 }
@@ -414,6 +479,26 @@ func PrintUsage() {
 	fmt.Println("extract -- extract supd+supc to --bin-path only, no service registration.")
 }
 
+// ensureRoot makes sure install/upgrade/clean runs as root.
+// done=true means a pkexec child was started and already did the whole work;
+// (false, nil) means we are root and should continue in-process.
+func ensureRoot(op, binPath, etcPath string) (done bool, err error) {
+	plan := planElevation(os.Geteuid(), os.Getenv(elevatedEnvName) == "1", exec.LookPath)
+	switch plan.kind {
+	case elevRun:
+		return false, nil
+	case elevPkexec:
+		if err := runElevated(plan.path, op, binPath, etcPath); err != nil {
+			return true, err
+		}
+		return true, nil
+	case elevFailed:
+		return false, fmt.Errorf("supd setup %s is still not running as root after pkexec elevation", op)
+	default:
+		return false, fmt.Errorf("supd setup %s requires root privileges (polkit/pkexec not found); re-run as root, e.g. %s", op, rootHint(op, binPath, etcPath))
+	}
+}
+
 // Execute implements go-flags.Command; it dispatches on the positional Op field.
 func (c *Command) Execute(args []string) error {
 	op := c.Op
@@ -427,19 +512,9 @@ func (c *Command) Execute(args []string) error {
 
 	c.ResolveInstallPaths()
 
-	// Non-root + no-tty => sudo cannot prompt; bail out cleanly instead of failing
-	// mid-way through the install like the original shell scripts would.
-	// extract is allowed to run even in this state as long as no privileged writes
-	// are required (target dir writable by current user); sudoExec itself will
-	// surface the failure otherwise.
-	if op != "extract" && os.Geteuid() != 0 && !hasTTY() {
-		fmt.Println("please run with sudo or as root")
-		return nil
-	}
-
 	switch op {
 	case "install", "upgrade", "clean":
-		// fall through to handler dispatch below
+		// fall through to handler dispatch below (needs root, see ensureRoot)
 	case "extract":
 		src, err := locateSourceBinary()
 		if err != nil {
@@ -453,6 +528,22 @@ func (c *Command) Execute(args []string) error {
 	default:
 		PrintUsage()
 		return nil
+	}
+
+	// Non-root callers are re-executed through polkit's pkexec (the same
+	// authorization path systemctl uses; no sudo involved). Without pkexec we
+	// only tell the user how to run as root.
+	if !isDryRun() {
+		done, err := ensureRoot(op, c.BinPath, c.EtcPath)
+		if err != nil {
+			return err
+		}
+		if done {
+			// The pkexec child already ran the whole operation as root.
+			return nil
+		}
+	} else if os.Geteuid() != 0 {
+		log.Printf("[dry-run] non-root: would elevate via pkexec before running 'setup %s'", op)
 	}
 
 	kind := envKind()

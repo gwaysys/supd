@@ -80,6 +80,10 @@ func Run() {
 				fmt.Fprintf(os.Stderr, "error when parsing command: %s\n", err)
 				os.Exit(1)
 			}
+			return
 		}
+		// 子命令返回的错误（如 setup 需要 root）：打印并以非零退出
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 }

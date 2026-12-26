@@ -57,7 +57,7 @@ func setupDarwin(op, src, binPath, etcPath string) error {
 		if err := writeAsRoot(darwinPlistPath, []byte(DarwinPlist(binPath, etcPath)), 0644); err != nil {
 			return err
 		}
-		return sudoExec("launchctl", "load", darwinPlistPath)
+		return privilegedExec("launchctl", "load", darwinPlistPath)
 
 	case "upgrade":
 		if _, err := os.Stat(darwinPlistPath); err == nil {
@@ -71,10 +71,10 @@ func setupDarwin(op, src, binPath, etcPath string) error {
 
 	case "clean":
 		if _, err := os.Stat(darwinPlistPath); err == nil {
-			if err := sudoExec("launchctl", "unload", darwinPlistPath); err != nil {
+			if err := privilegedExec("launchctl", "unload", darwinPlistPath); err != nil {
 				return err
 			}
-			if err := sudoExec("rm", "-f", darwinPlistPath); err != nil {
+			if err := privilegedExec("rm", "-f", darwinPlistPath); err != nil {
 				return err
 			}
 			return cleanBin(binPath)

@@ -54,13 +54,13 @@ func setupSystemd(op, src, binPath, etcPath string) error {
 		if err := writeAsRoot(systemdUnitPath, []byte(SystemdServiceUnit(binPath, etcPath)), 0644); err != nil {
 			return err
 		}
-		if err := sudoExec("systemctl", "daemon-reload"); err != nil {
+		if err := privilegedExec("systemctl", "daemon-reload"); err != nil {
 			return err
 		}
-		if err := sudoExec("systemctl", "enable", "supd"); err != nil {
+		if err := privilegedExec("systemctl", "enable", "supd"); err != nil {
 			return err
 		}
-		return sudoExec("systemctl", "start", "supd")
+		return privilegedExec("systemctl", "start", "supd")
 
 	case "upgrade":
 		if _, err := os.Stat(systemdUnitPath); err == nil {
@@ -69,23 +69,23 @@ func setupSystemd(op, src, binPath, etcPath string) error {
 			}
 			fmt.Println("Upgrade bin done, need do 'systemctl restart supd' by manually.")
 			// Intentionally NOT calling `systemctl restart supd` here:
-			// matches the historical `#sudo systemctl restart supd` comment.
+			// matches the historical `#systemctl restart supd` comment.
 			return nil
 		}
 		fmt.Println("Not installed")
 
 	case "clean":
 		if _, err := os.Stat(systemdUnitPath); err == nil {
-			if err := sudoExec("systemctl", "stop", "supd"); err != nil {
+			if err := privilegedExec("systemctl", "stop", "supd"); err != nil {
 				return err
 			}
-			if err := sudoExec("systemctl", "disable", "supd"); err != nil {
+			if err := privilegedExec("systemctl", "disable", "supd"); err != nil {
 				return err
 			}
-			if err := sudoExec("rm", "-f", systemdUnitPath); err != nil {
+			if err := privilegedExec("rm", "-f", systemdUnitPath); err != nil {
 				return err
 			}
-			if err := sudoExec("systemctl", "daemon-reload"); err != nil {
+			if err := privilegedExec("systemctl", "daemon-reload"); err != nil {
 				return err
 			}
 			return cleanBin(binPath)
