@@ -574,6 +574,7 @@ func (c *Config) parseProgram(cfg *ini.File) []string {
 		if program_or_event_listener {
 			programName := section.Name()[len(prefix):]
 			originalProcName := programName
+			originalCmd := section.Key("command").String()
 
 			//get the number of processes
 			numProcs, err := section.Key("numprocs").Int()
@@ -598,7 +599,7 @@ func (c *Config) parseProgram(cfg *ini.File) []string {
 					"process_num", fmt.Sprintf("%d", i),
 					"group_name", c.ProgramGroup.GetGroup(programName, programName),
 					"here", c.GetConfigFileDir())
-				cmd, err := envs.Eval(section.Key("command").String())
+				cmd, err := envs.Eval(originalCmd)
 				if err != nil {
 					continue
 				}

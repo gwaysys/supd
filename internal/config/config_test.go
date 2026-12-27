@@ -131,6 +131,23 @@ func TestProgramInGroup(t *testing.T) {
 	}
 }
 
+func TestNumprocsCommand(t *testing.T) {
+	config, err := parse([]byte("[program:test]\ncommand=/bin/test -p 810%(process_num)d\nprocess_name=test_%(process_num)d\nnumprocs=3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		entry := config.GetProgram(fmt.Sprintf("test_%d", i))
+		if entry == nil {
+			t.Fatalf("program test_%d is not loaded", i)
+		}
+		expected := fmt.Sprintf("/bin/test -p 810%d", i)
+		if cmd := entry.GetString("command", ""); cmd != expected {
+			t.Errorf("test_%d: expected command %q, got %q", i, expected, cmd)
+		}
+	}
+}
+
 func TestToRegex(t *testing.T) {
 	pattern := toRegexp("/an/absolute/*.conf")
 	matched, err := regexp.MatchString(pattern, "/an/absolute/ab.conf")
